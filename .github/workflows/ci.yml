@@ -1,0 +1,26 @@
+name: 自動テスト
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.12.0'
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/appearance.test.mjs tests/item-fields.test.mjs tests/shopping-search.test.mjs tests/inventory.test.mjs tests/inventory-persistence.test.mjs
+      - run: npm run lint -- --no-cache
+      - run: npx --no-install tsc --noEmit --incremental false

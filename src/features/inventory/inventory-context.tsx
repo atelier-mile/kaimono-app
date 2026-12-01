@@ -4,19 +4,13 @@ import { Alert } from 'react-native';
 
 import { isEstimatedPrice } from './item-fields';
 
-export type ItemCategory = '食品' | '飲み物' | '日用品';
-export type ShoppingFrequency = 'いつも買う' | 'たまに買う' | '一度だけ';
-export type AppMode = 'simple' | 'advanced';
+import {
+  addInventoryItem, decodeInventory, removeInventoryItem, toggleInventoryStock, updateInventoryItem,
+  type AppMode, type InventoryItem,
+} from './inventory-core';
+import { createSaveQueue, readInventorySnapshot } from './inventory-persistence';
 
-export type InventoryItem = {
-  id: string;
-  name: string;
-  category: ItemCategory;
-  frequency: ShoppingFrequency;
-  inStock: boolean;
-  estimatedPrice?: number;
-  icon?: string;
-};
+export type { AppMode, InventoryItem, ItemCategory, ShoppingFrequency } from './inventory-core';
 
 type InventoryContextValue = {
   items: InventoryItem[];
@@ -42,17 +36,22 @@ const startingItems: InventoryItem[] = [
   { id: 'detergent', name: '洗剤', category: '日用品', frequency: 'たまに買う', inStock: true },
 ];
 
-function isInventoryItem(value: unknown): value is InventoryItem {
-  if (!value || typeof value !== 'object') return false;
-  const item = value as Partial<InventoryItem>;
-  return (
-    typeof item.id === 'string' &&
-    typeof item.name === 'string' &&
-    (item.category === '食品' || item.category === '飲み物' || item.category === '日用品') &&
-    (item.frequency === 'いつも買う' ||
-      item.frequency === 'たまに買う' ||
-      item.frequency === '一度だけ') &&
-    typeof item.inStock === 'boolean'
+function reportSaveFailure(queue: ReturnType<typeof createSaveQueue>, key: string, requestId: number) {
+  if (!queue.isCurrent(key, requestId)) return;
+  const isInventory = key === STORAGE_KEY;
+  Alert.alert(
+    isInventory ? '品物を保存できません' : '設定を保存できません',
+    '変更はまだ保存されていません。空き容量などを確認して再試行してください。',
+    [
+      { text: 'あとで', style: 'cancel' },
+      {
+        text: '再試行',
+        onPress: () => {
+          const retry = queue.retryTracked(key);
+          void retry.promise.catch(() => reportSaveFailure(queue, key, retry.id));
+        },
+      },
+    ]
   );
 }
 
@@ -65,32 +64,21 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
   const [canSave, setCanSave] = useState(false);
   const savedInventory = useRef('');
   const savedDisplayMode = useRef<AppMode>('simple');
-  const saveQueue = useRef(Promise.resolve());
+  const saveQueue = useRef(createSaveQueue(AsyncStorage));
+
+
 
   useEffect(() => {
     let isActive = true;
 
     async function loadItems() {
       try {
-        const savedItems = await AsyncStorage.getItem(STORAGE_KEY);
-        const savedMode = await AsyncStorage.getItem(MODE_STORAGE_KEY);
+        const { savedItems, savedMode } = await readInventorySnapshot(AsyncStorage, STORAGE_KEY, MODE_STORAGE_KEY);
         if (savedMode === 'simple' || savedMode === 'advanced') {
           if (isActive) setMode(savedMode);
           savedDisplayMode.current = savedMode;
         }
-        let loadedItems = startingItems;
-        if (savedItems !== null) {
-          const parsedItems: unknown = JSON.parse(savedItems);
-          if (!Array.isArray(parsedItems) || !parsedItems.every(isInventoryItem)) {
-            throw new Error('保存データの形式を確認できませんでした。');
-          }
-          // 任意項目がない旧データも読み込む。不正な任意項目で一覧全体を捨てない。
-          loadedItems = parsedItems.map((item) => ({
-            ...item,
-            estimatedPrice: isEstimatedPrice(item.estimatedPrice) ? item.estimatedPrice : undefined,
-            icon: typeof item.icon === 'string' ? item.icon : undefined,
-          }));
-        }
+        const loadedItems = decodeInventory(savedItems, startingItems, isEstimatedPrice);
         if (isActive) {
           savedInventory.current = JSON.stringify(loadedItems);
           setItems(loadedItems);
@@ -115,9 +103,8 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!isReady || !canSave || mode === savedDisplayMode.current) return;
     savedDisplayMode.current = mode;
-    saveQueue.current = saveQueue.current.then(() => AsyncStorage.setItem(MODE_STORAGE_KEY, mode)).catch(() => {
-      Alert.alert('設定を保存できません', '空き容量などを確認し、表示モードを選び直してください。');
-    });
+    const request = saveQueue.current.enqueueTracked(MODE_STORAGE_KEY, mode);
+    void request.promise.catch(() => reportSaveFailure(saveQueue.current, MODE_STORAGE_KEY, request.id));
   }, [mode, isReady, canSave]);
 
   useEffect(() => {
@@ -125,9 +112,8 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
     if (!isReady || !canSave || serialized === savedInventory.current) return;
     savedInventory.current = serialized;
     // 連続操作でも古い書き込みが後から完了しないよう順番に保存する。
-    saveQueue.current = saveQueue.current.then(() => AsyncStorage.setItem(STORAGE_KEY, serialized)).catch(() => {
-      Alert.alert('品物を保存できません', '変更はまだ保存されていません。空き容量などを確認して、もう一度操作してください。');
-    });
+    const request = saveQueue.current.enqueueTracked(STORAGE_KEY, serialized);
+    void request.promise.catch(() => reportSaveFailure(saveQueue.current, STORAGE_KEY, request.id));
   }, [items, isReady, canSave]);
 
   function addItem(item: Omit<InventoryItem, 'id' | 'inStock'>) {
@@ -137,7 +123,7 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       inStock: true,
     };
-    setItems((currentItems) => [...currentItems, newItem]);
+    setItems((currentItems) => addInventoryItem(currentItems, newItem));
   }
 
   function updateItem(
@@ -145,23 +131,17 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
     changes: Pick<InventoryItem, 'name' | 'category' | 'frequency' | 'estimatedPrice' | 'icon'>
   ) {
     if (!canSave) return;
-    setItems((currentItems) =>
-      currentItems.map((item) => (item.id === itemId ? { ...item, ...changes } : item))
-    );
+    setItems((currentItems) => updateInventoryItem(currentItems, itemId, changes));
   }
 
   function removeItem(itemId: string) {
     if (!canSave) return;
-    setItems((currentItems) => currentItems.filter((item) => item.id !== itemId));
+    setItems((currentItems) => removeInventoryItem(currentItems, itemId));
   }
 
   function toggleStock(itemId: string) {
     if (!canSave) return;
-    setItems((currentItems) =>
-      currentItems.map((item) =>
-        item.id === itemId ? { ...item, inStock: !item.inStock } : item
-      )
-    );
+    setItems((currentItems) => toggleInventoryStock(currentItems, itemId));
   }
 
   return (
