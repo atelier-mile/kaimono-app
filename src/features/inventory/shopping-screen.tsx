@@ -8,6 +8,7 @@ import { ModeSettingsButton } from './mode-settings-button';
 import { categoryColors } from './category-colors';
 import { isEstimatedPrice } from './item-fields';
 import { matchesItemName } from './shopping-search';
+import { purchaseRemovesItem, selectShoppingItems, summarizeShoppingItems } from './inventory-core';
 
 const categoryOrder: ItemCategory[] = ['食品', '飲み物', '日用品'];
 
@@ -17,12 +18,8 @@ export function ShoppingScreen() {
   const isAdvanced = mode === 'advanced';
   const [searchQuery, setSearchQuery] = useState('');
   const isSearching = searchQuery.trim().length > 0;
-  const missingItems = items.filter((item) => !item.inStock && categoryOrder.includes(item.category) && matchesItemName(item.name, searchQuery));
-  const estimatedTotal = missingItems.reduce(
-    (total, item) => total + (isEstimatedPrice(item.estimatedPrice) ? item.estimatedPrice : 0),
-    0
-  );
-  const unpricedCount = missingItems.filter((item) => !isEstimatedPrice(item.estimatedPrice)).length;
+  const missingItems = selectShoppingItems(items, searchQuery, matchesItemName);
+  const { total: estimatedTotal, unpricedCount } = summarizeShoppingItems(missingItems, isEstimatedPrice);
 
   if (!isReady) {
     return (
@@ -114,26 +111,26 @@ export function ShoppingScreen() {
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={
-                          isAdvanced && item.frequency === '一度だけ'
+                          purchaseRemovesItem(item, mode)
                             ? `${item.name}を買って一覧から削除`
                             : `${item.name}を買ったので在庫ありにする`
                         }
                         onPress={() =>
-                          isAdvanced && item.frequency === '一度だけ'
+                          purchaseRemovesItem(item, mode)
                             ? removeItem(item.id)
                             : toggleStock(item.id)
                         }
                         style={({ pressed }) => [
                           styles.doneButton,
-                          isAdvanced && item.frequency === '一度だけ' && styles.removeButton,
+                          purchaseRemovesItem(item, mode) && styles.removeButton,
                           pressed && styles.pressed,
                         ]}>
                         <Text
                           style={[
                             styles.doneButtonText,
-                            isAdvanced && item.frequency === '一度だけ' && styles.removeButtonText,
+                            purchaseRemovesItem(item, mode) && styles.removeButtonText,
                           ]}>
-                          {isAdvanced && item.frequency === '一度だけ' ? '買って削除' : '買った'}
+                          {purchaseRemovesItem(item, mode) ? '買って削除' : '買った'}
                         </Text>
                       </Pressable>
                     </View>
